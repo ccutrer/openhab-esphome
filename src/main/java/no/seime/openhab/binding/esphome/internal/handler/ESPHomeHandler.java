@@ -490,7 +490,7 @@ public class ESPHomeHandler extends BaseThingHandler
     public void handleCommand(ChannelUID channelUID, Command command) {
         synchronized (connectionStateLock) {
             if (connectionState != ConnectionState.CONNECTED || provisioningConnection) {
-                logger.warn("[{}] Not connected, ignoring command {}", logPrefix, command);
+                logger.debug("[{}] Not connected, ignoring command {}", logPrefix, command);
                 return;
             }
 
