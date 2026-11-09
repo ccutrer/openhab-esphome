@@ -15,12 +15,17 @@ package no.seime.openhab.binding.esphome.internal.handler;
 import static no.seime.openhab.binding.esphome.internal.BindingConstants.*;
 
 import java.math.BigDecimal;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.apache.commons.lang3.StringUtils;
 import org.eclipse.jdt.annotation.NonNull;
@@ -45,6 +50,7 @@ import org.osgi.framework.ServiceRegistration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.google.common.net.InetAddresses;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.GeneratedMessage;
 import com.jano7.executor.KeySequentialExecutor;
@@ -56,7 +62,7 @@ import no.seime.openhab.binding.esphome.internal.audio.VoiceLocationResolver;
 import no.seime.openhab.binding.esphome.internal.bluetooth.ESPHomeBluetoothProxyHandler;
 import no.seime.openhab.binding.esphome.internal.comm.*;
 import no.seime.openhab.binding.esphome.internal.comm.ConnectionTargetResolver.ResolvedConnectionTarget;
-import no.seime.openhab.binding.esphome.internal.discovery.ESPHomeMDNSHostnameResolver;
+import no.seime.openhab.binding.esphome.internal.discovery.ESPHomeHostnameResolver;
 import no.seime.openhab.binding.esphome.internal.handler.EncryptionKeyProvisioning.AdoptionFailedException;
 import no.seime.openhab.binding.esphome.internal.handler.action.AbstractESPHomeThingAction;
 import no.seime.openhab.binding.esphome.internal.handler.action.DynamicThingActionsGenerator;
@@ -103,13 +109,14 @@ public class ESPHomeHandler extends BaseThingHandler
     private final List<Channel> dynamicChannels = new CopyOnWriteArrayList<>();
     private final ESPHomeEventSubscriber eventSubscriber;
     private final MonitoredCompositeExecutorService executorService;
+    private final ExecutorService backgroundExecutor;
     private final KeySequentialExecutor packetProcessor;
     private final HomeAssistantBridge homeAssistantBridge;
     private final BindingConfiguration bindingConfiguration;
     private final BundleContext bundleContext;
     private final ESPHomeVersionService versionService;
     private final FirmwareUpgradeService firmwareUpgradeService;
-    private final ConnectionTargetResolver connectionTargetResolver;
+    private final ESPHomeHostnameResolver hostnameResolver;
     private final ESPHomeSerialPortProvider serialPortProvider;
     private @Nullable ESPHomeConfiguration config;
     private @Nullable EncryptedFrameHelper frameHelper;
@@ -157,10 +164,10 @@ public class ESPHomeHandler extends BaseThingHandler
     public ESPHomeHandler(Thing thing, ConnectionSelector connectionSelector,
             ESPChannelTypeProvider dynamicChannelTypeProvider, ESPStateDescriptionProvider stateDescriptionProvider,
             ESPHomeEventSubscriber eventSubscriber, MonitoredCompositeExecutorService executorService,
-            KeySequentialExecutor packetProcessor, EventPublisher eventPublisher,
+            ExecutorService backgroundExecutor, KeySequentialExecutor packetProcessor, EventPublisher eventPublisher,
             BindingConfiguration bindingConfiguration, BundleContext bundleContext,
             ESPHomeVersionService versionService, FirmwareUpgradeService firmwareUpgradeService,
-            ESPHomeMDNSHostnameResolver mdnsHostnameResolver, AudioHTTPServer audioHTTPServer,
+            ESPHomeHostnameResolver hostnameResolver, AudioHTTPServer audioHTTPServer,
             NetworkAddressService networkAddressService, @Nullable ManagedThingProvider managedThingProvider,
             ESPHomeSerialPortProvider serialPortProvider, VoiceLocationResolver voiceLocationResolver) {
         super(thing);
@@ -172,13 +179,14 @@ public class ESPHomeHandler extends BaseThingHandler
         logPrefix = thing.getUID().getId();
         this.eventSubscriber = eventSubscriber;
         this.executorService = executorService;
+        this.backgroundExecutor = backgroundExecutor;
         this.packetProcessor = packetProcessor;
         this.homeAssistantBridge = new HomeAssistantBridge(this, eventPublisher, eventSubscriber);
         this.bindingConfiguration = bindingConfiguration;
         this.bundleContext = bundleContext;
         this.versionService = versionService;
         this.firmwareUpgradeService = firmwareUpgradeService;
-        this.connectionTargetResolver = new ConnectionTargetResolver(mdnsHostnameResolver);
+        this.hostnameResolver = hostnameResolver;
         this.serialPortProvider = serialPortProvider;
         this.audioManager = new DeviceAudioManager(this, bundleContext, audioHTTPServer, networkAddressService,
                 bindingConfiguration, () -> config != null && config.voiceDialog,
@@ -339,92 +347,114 @@ public class ESPHomeHandler extends BaseThingHandler
 
                 String hostname = config.hostname;
                 int port = config.port;
-                ResolvedConnectionTarget connectionTarget = connectionTargetResolver.resolve(hostname,
-                        thing.getProperties().get(PROPERTY_LAST_KNOWN_IP_ADDRESS), logPrefix);
-                resolvedIpAddressForCurrentConnection = connectionTarget.cacheLastKnownIpAddress()
-                        ? connectionTarget.ipAddress()
-                        : null;
-                applyLastKnownIpAddressPolicy(connectionTarget);
-
-                logger.info("[{}] Trying to connect to {}:{}", logPrefix, connectionTarget.logTarget(), port);
-                if (config.deepSleep && getThing().getStatus() != ThingStatus.ONLINE) {
-                    updateStatus(ThingStatus.UNKNOWN, ThingStatusDetail.NONE,
-                            String.format("Connecting to %s:%d", connectionTarget.statusTarget(), port));
+                ResolvedConnectionTarget literalConnectionTarget = resolveLiteralConnectionTarget(hostname);
+                if (literalConnectionTarget != null) {
+                    connectToResolvedTarget(literalConnectionTarget, port);
+                    return;
                 }
 
-                provisioningConnection = false;
-                provisioningKeyPending = false;
-                provisioningBindingKey = false;
-                boolean tryBootstrap = bootstrapFallbackPending;
-                bootstrapFallbackPending = false;
-                String encryptionKey = config.encryptionKey;
-                defaultEncryptionKeyInUse = bindingConfiguration.getDefaultEncryptionKey();
-                if (StringUtils.isBlank(encryptionKey)) {
-                    encryptionKey = StringUtils.defaultString(bindingConfiguration.getDefaultEncryptionKey());
-                    if (tryBootstrap && StringUtils.isNotBlank(encryptionKey)) {
-                        EncryptionKeyProvisioning.rejectProvisioningKey(encryptionKey);
-                        logger.info(
-                                "[{}] Device rejected the binding default encryption key, trying to adopt it with the bootstrap key",
-                                logPrefix);
-                        encryptionKey = EncryptionKeyProvisioning.PROVISIONING_KEY;
-                        provisioningConnection = true;
-                        provisioningBindingKey = true;
-                    }
-                }
-                if (StringUtils.isBlank(encryptionKey)) {
-                    if (managedThingProvider == null || managedThingProvider.get(thing.getUID()) == null) {
-                        updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                                "No encryption key configured. Automatic adoption requires an editable Thing; configure encryptionKey manually");
-                        return;
-                    }
-                    encryptionKey = EncryptionKeyProvisioning.PROVISIONING_KEY;
-                    provisioningConnection = true;
-                } else if (!provisioningBindingKey) {
-                    EncryptionKeyProvisioning.rejectProvisioningKey(Objects.requireNonNull(encryptionKey));
-                }
-
-                frameHelper = new EncryptedFrameHelper(connectionSelector, createConnectionListener(generation),
-                        encryptionKey, config.deviceId, logPrefix, packetProcessor);
-
-                frameHelper.connect(connectionTarget.connectHost(), port);
-
-                scheduleConnectionTimeoutWatchdog("Connection watchdog", "Connection attempt timed out");
-
+                hostnameResolver.resolve(hostname, getResolveTimeoutSeconds())
+                        .whenComplete((address, error) -> backgroundExecutor
+                                .execute(() -> completeResolvedConnect(generation, hostname, port, address, error)));
             } catch (ProtocolException e) {
-                connectionGeneration++;
-                Throwable cause = e.getCause();
-                String message = e.getMessage();
-                if (cause != null) {
-                    if (message == null) {
-                        message = cause.getMessage();
-                    } else {
-                        String causeMessage = cause.getMessage();
-                        if (causeMessage != null) {
-                            message += " (" + cause.getMessage() + ")";
-                        }
-                    }
-                }
-                if (logger.isDebugEnabled()) {
-                    logger.warn("[{}] Error initial connection: {}", logPrefix, message, e);
-                } else {
-                    logger.warn("[{}] Error initial connection: {}", logPrefix, message);
-                }
-                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, message);
-                connectionState = ConnectionState.UNINITIALIZED;
-                resolvedIpAddressForCurrentConnection = null;
+                handleInitialConnectionError(e);
+            } catch (RuntimeException e) {
+                handleInitialConnectionError(
+                        new ProtocolAPIError("Error resolving hostname '" + config.hostname + "'", e));
+            }
+        }
+    }
 
-                if (config.deepSleep) {
-                    if (logger.isDebugEnabled()) {
-                        logger.info("[{}] Error connecting to device in deep sleep mode. Will wait for next wakeup: {}",
-                                logPrefix, message, e);
-                    } else {
-                        logger.info("[{}] Error connecting to device in deep sleep mode. Will wait for next wakeup: {}",
-                                logPrefix, message);
-                    }
-                } else {
-                    scheduleConnect(exponentialBackoff.getNextDelay());
+    private void completeResolvedConnect(long generation, String hostname, int port,
+            @Nullable InetAddress resolvedAddress, @Nullable Throwable resolutionError) {
+        synchronized (connectionStateLock) {
+            if (disposed || generation != connectionGeneration || connectionState != ConnectionState.CONNECTING) {
+                return;
+            }
+            try {
+                ResolvedConnectionTarget connectionTarget = resolutionError == null && resolvedAddress != null
+                        ? createResolvedConnectionTarget(hostname, resolvedAddress)
+                        : resolveFailedConnectionTarget(hostname, resolutionError);
+                connectToResolvedTarget(connectionTarget, port);
+            } catch (ProtocolException e) {
+                handleInitialConnectionError(e);
+            }
+        }
+    }
+
+    private void connectToResolvedTarget(ResolvedConnectionTarget connectionTarget, int port) throws ProtocolException {
+        resolvedIpAddressForCurrentConnection = connectionTarget.cacheLastKnownIpAddress()
+                ? connectionTarget.ipAddress()
+                : null;
+        applyLastKnownIpAddressPolicy(connectionTarget);
+
+        logger.info("[{}] Trying to connect to {}:{}", logPrefix, connectionTarget.logTarget(), port);
+        if (config.deepSleep && getThing().getStatus() != ThingStatus.ONLINE) {
+            updateStatus(ThingStatus.UNKNOWN, ThingStatusDetail.NONE,
+                    String.format("Connecting to %s:%d", connectionTarget.statusTarget(), port));
+        }
+
+        provisioningConnection = false;
+        provisioningKeyPending = false;
+        provisioningBindingKey = false;
+        boolean tryBootstrap = bootstrapFallbackPending;
+        bootstrapFallbackPending = false;
+        String encryptionKey = config.encryptionKey;
+        defaultEncryptionKeyInUse = bindingConfiguration.getDefaultEncryptionKey();
+        if (StringUtils.isBlank(encryptionKey)) {
+            encryptionKey = StringUtils.defaultString(bindingConfiguration.getDefaultEncryptionKey());
+            if (tryBootstrap && StringUtils.isNotBlank(encryptionKey)) {
+                EncryptionKeyProvisioning.rejectProvisioningKey(encryptionKey);
+                logger.info(
+                        "[{}] Device rejected the binding default encryption key, trying to adopt it with the bootstrap key",
+                        logPrefix);
+                encryptionKey = EncryptionKeyProvisioning.PROVISIONING_KEY;
+                provisioningConnection = true;
+                provisioningBindingKey = true;
+            }
+        }
+        if (StringUtils.isBlank(encryptionKey)) {
+            if (managedThingProvider == null || managedThingProvider.get(thing.getUID()) == null) {
+                updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
+                        "No encryption key configured. Automatic adoption requires an editable Thing; configure encryptionKey manually");
+                return;
+            }
+            encryptionKey = EncryptionKeyProvisioning.PROVISIONING_KEY;
+            provisioningConnection = true;
+        } else if (!provisioningBindingKey) {
+            EncryptionKeyProvisioning.rejectProvisioningKey(Objects.requireNonNull(encryptionKey));
+        }
+
+        frameHelper = new EncryptedFrameHelper(connectionSelector, createConnectionListener(connectionGeneration),
+                encryptionKey, config.deviceId, logPrefix, packetProcessor);
+
+        frameHelper.connect(connectionTarget.connectHost(), port);
+
+        scheduleConnectionTimeoutWatchdog("Connection watchdog", "Connection attempt timed out");
+    }
+
+    private void handleInitialConnectionError(ProtocolException e) {
+        connectionGeneration++;
+        Throwable cause = e.getCause();
+        String message = e.getMessage();
+        if (cause != null) {
+            if (message == null) {
+                message = cause.getMessage();
+            } else {
+                String causeMessage = cause.getMessage();
+                if (causeMessage != null) {
+                    message += " (" + cause.getMessage() + ")";
                 }
             }
+        }
+        logger.warn("[{}] Error initial connection: {}", logPrefix, message);
+        updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR, message);
+        connectionState = ConnectionState.UNINITIALIZED;
+        resolvedIpAddressForCurrentConnection = null;
+        if (config.deepSleep) {
+            logger.info("[{}] Error connecting to device in deep sleep mode. Will wait for next wakeup", logPrefix, e);
+        } else {
+            scheduleConnect(exponentialBackoff.getNextDelay());
         }
     }
 
@@ -1095,6 +1125,69 @@ public class ESPHomeHandler extends BaseThingHandler
         }
     }
 
+    private @Nullable ResolvedConnectionTarget resolveLiteralConnectionTarget(String configuredHostname) {
+        if (InetAddresses.isInetAddress(configuredHostname)) {
+            InetAddress configuredAddress = InetAddresses.forString(configuredHostname);
+            String configuredIpAddress = configuredAddress.getHostAddress();
+            return new ResolvedConnectionTarget(configuredIpAddress, configuredIpAddress, configuredHostname,
+                    configuredHostname, false);
+        }
+        Optional<String> mdnsIp = hostnameResolver.resolveCached(configuredHostname);
+        if (mdnsIp.isPresent()) {
+            String ip = mdnsIp.get();
+            logger.debug("[{}] Resolved '{}' via mDNS cache to {}", logPrefix, configuredHostname, ip);
+            return new ResolvedConnectionTarget(ip, ip, configuredHostname + " (mDNS " + ip + ")", configuredHostname,
+                    true);
+        }
+        return null;
+    }
+
+    private ResolvedConnectionTarget createResolvedConnectionTarget(String configuredHostname,
+            InetAddress resolvedAddress) {
+        return new ResolvedConnectionTarget(resolvedAddress.getHostAddress(), resolvedAddress.getHostAddress(),
+                configuredHostname, configuredHostname, true);
+    }
+
+    private ResolvedConnectionTarget resolveFailedConnectionTarget(String configuredHostname,
+            @Nullable Throwable resolutionError) throws ProtocolAPIError {
+        Throwable error = unwrapCompletionException(resolutionError);
+        if (error instanceof UnknownHostException e) {
+            String lastKnownIpAddress = StringUtils
+                    .trimToNull(thing.getProperties().get(PROPERTY_LAST_KNOWN_IP_ADDRESS));
+            if (lastKnownIpAddress != null && InetAddresses.isInetAddress(lastKnownIpAddress)) {
+                logger.warn("[{}] Failed to resolve '{}'. Falling back to cached IP {}", logPrefix, configuredHostname,
+                        lastKnownIpAddress);
+                return new ResolvedConnectionTarget(lastKnownIpAddress, lastKnownIpAddress,
+                        configuredHostname + " (cached " + lastKnownIpAddress + ")", lastKnownIpAddress, true);
+            }
+            throw new ProtocolAPIError("Failed to resolve hostname '" + configuredHostname + "'", e);
+        } else if (error instanceof TimeoutException e) {
+            throw new ProtocolAPIError("Timed out resolving hostname '" + configuredHostname + "' after "
+                    + getResolveTimeoutSeconds() + " seconds", e);
+        } else if (error instanceof InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ProtocolAPIError("Interrupted resolving hostname '" + configuredHostname + "'", e);
+        } else if (error instanceof ProtocolAPIError e) {
+            throw e;
+        }
+        if (error == null) {
+            throw new ProtocolAPIError("Error resolving hostname '" + configuredHostname + "'");
+        }
+        throw new ProtocolAPIError("Error resolving hostname '" + configuredHostname + "'", error);
+    }
+
+    private @Nullable Throwable unwrapCompletionException(@Nullable Throwable error) {
+        while (error instanceof CompletionException && error.getCause() != null) {
+            error = error.getCause();
+        }
+        return error;
+    }
+
+    private int getResolveTimeoutSeconds() {
+        ESPHomeConfiguration currentConfig = config;
+        return currentConfig != null ? currentConfig.resolveTimeout : new ESPHomeConfiguration().resolveTimeout;
+    }
+
     private void applyLastKnownIpAddressPolicy(ResolvedConnectionTarget connectionTarget) {
         if (!connectionTarget.cacheLastKnownIpAddress()) {
             setThingProperty(PROPERTY_LAST_KNOWN_IP_ADDRESS, null);
@@ -1258,6 +1351,10 @@ public class ESPHomeHandler extends BaseThingHandler
     private void scheduleConnect(int delaySeconds) {
         synchronized (connectionStateLock) {
             cancelConnectFuture();
+            if (delaySeconds == 0) {
+                connect();
+                return;
+            }
             connectFuture = executorService.schedule(this::connect, delaySeconds, TimeUnit.SECONDS,
                     String.format("[%s] Connect", logPrefix), 7000);
         }

@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
+import java.net.UnknownHostException;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
@@ -11,8 +12,73 @@ import org.junit.jupiter.api.Test;
 import io.esphome.api.DeviceInfoResponse;
 import no.seime.openhab.binding.esphome.internal.*;
 import no.seime.openhab.binding.esphome.internal.comm.ConnectionTargetResolver.ResolvedConnectionTarget;
+import no.seime.openhab.binding.esphome.internal.comm.ProtocolAPIError;
 
 class ESPHomeHandlerLastKnownIpAddressTest extends AbstractESPHomeHandlerTest {
+
+    @Test
+    void fallsBackToCachedIpAddressWhenHostnameResolutionFails() throws Exception {
+        thing.setProperties(Map.of(BindingConstants.PROPERTY_LAST_KNOWN_IP_ADDRESS, "127.0.0.1"));
+
+        Object target = invokeMethod("resolveFailedConnectionTarget", new Class<?>[] { String.class, Throwable.class },
+                "device.invalid", new UnknownHostException("device.invalid"));
+
+        assertEquals("127.0.0.1", invokeRecordAccessor(target, "connectHost"));
+        assertEquals("127.0.0.1", invokeRecordAccessor(target, "ipAddress"));
+    }
+
+    @Test
+    void fallsBackToTrimmedCachedIpAddressWhenHostnameResolutionFails() throws Exception {
+        thing.setProperties(Map.of(BindingConstants.PROPERTY_LAST_KNOWN_IP_ADDRESS, " 127.0.0.1 "));
+
+        Object target = invokeMethod("resolveFailedConnectionTarget", new Class<?>[] { String.class, Throwable.class },
+                "device.invalid", new UnknownHostException("device.invalid"));
+
+        assertEquals("127.0.0.1", invokeRecordAccessor(target, "connectHost"));
+        assertEquals("127.0.0.1", invokeRecordAccessor(target, "ipAddress"));
+    }
+
+    @Test
+    void throwsWhenHostnameResolutionFailsWithoutCachedIpAddress() {
+        Exception error = assertThrows(Exception.class,
+                () -> invokeMethod("resolveFailedConnectionTarget", new Class<?>[] { String.class, Throwable.class },
+                        "device.invalid", new UnknownHostException("device.invalid")));
+
+        Throwable cause = error.getCause();
+        assertNotNull(cause);
+        assertInstanceOf(ProtocolAPIError.class, cause);
+        assertEquals("Failed to resolve hostname 'device.invalid'", cause.getMessage());
+    }
+
+    @Test
+    void throwsWhenHostnameResolutionFailsWithInvalidCachedIpAddress() {
+        thing.setProperties(Map.of(BindingConstants.PROPERTY_LAST_KNOWN_IP_ADDRESS, " not-an-ip "));
+
+        Exception error = assertThrows(Exception.class,
+                () -> invokeMethod("resolveFailedConnectionTarget", new Class<?>[] { String.class, Throwable.class },
+                        "device.invalid", new UnknownHostException("device.invalid")));
+
+        Throwable cause = error.getCause();
+        assertNotNull(cause);
+        assertInstanceOf(ProtocolAPIError.class, cause);
+        assertEquals("Failed to resolve hostname 'device.invalid'", cause.getMessage());
+    }
+
+    @Test
+    void doesNotUseCachedIpAddressWhenConfiguredHostnameIsLiteralIp() throws Exception {
+        thing.setProperties(Map.of(BindingConstants.PROPERTY_LAST_KNOWN_IP_ADDRESS, "127.0.0.1"));
+
+        Object target = invokeMethod("resolveLiteralConnectionTarget", new Class<?>[] { String.class }, "192.0.2.55");
+
+        assertEquals("192.0.2.55", invokeRecordAccessor(target, "connectHost"));
+        assertEquals("192.0.2.55", invokeRecordAccessor(target, "ipAddress"));
+        assertEquals(false, invokeRecordAccessor(target, "cacheLastKnownIpAddress"));
+
+        invokeMethod("applyLastKnownIpAddressPolicy", new Class<?>[] { target.getClass() }, target);
+
+        verify(callback).thingUpdated(argThat(updatedThing -> !updatedThing.getProperties()
+                .containsKey(BindingConstants.PROPERTY_LAST_KNOWN_IP_ADDRESS)));
+    }
 
     @Test
     void removesCachedIpAddressWhenConfiguredHostnameIsLiteralIp() throws Exception {

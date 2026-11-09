@@ -39,7 +39,7 @@ import no.seime.openhab.binding.esphome.internal.MonitoredCompositeExecutorServi
 import no.seime.openhab.binding.esphome.internal.audio.VoiceLocationResolver;
 import no.seime.openhab.binding.esphome.internal.comm.ConnectionSelector;
 import no.seime.openhab.binding.esphome.internal.comm.EncryptedFrameHelper;
-import no.seime.openhab.binding.esphome.internal.discovery.ESPHomeMDNSHostnameResolver;
+import no.seime.openhab.binding.esphome.internal.discovery.ESPHomeHostnameResolver;
 import no.seime.openhab.binding.esphome.internal.message.statesubscription.ESPHomeEventSubscriber;
 import no.seime.openhab.binding.esphome.internal.serial.ESPHomeSerialPortProvider;
 
@@ -66,7 +66,7 @@ class ESPHomeHandlerSerialProxyTest {
     @Mock
     private VoiceLocationResolver voiceLocationResolver;
     @Mock
-    private ESPHomeMDNSHostnameResolver mdnsHostnameResolver;
+    private ESPHomeHostnameResolver hostnameResolver;
     @Mock
     private ESPHomeVersionService versionService;
     @Mock
@@ -85,9 +85,9 @@ class ESPHomeHandlerSerialProxyTest {
         packetProcessorExecutor = Executors.newSingleThreadExecutor();
         handler = new ESPHomeHandler(new ThingImpl(BindingConstants.THING_TYPE_DEVICE, "device"),
                 new ConnectionSelector(), channelTypeProvider, stateDescriptionProvider, eventSubscriber, executor,
-                new KeySequentialExecutor(packetProcessorExecutor), eventPublisher, new BindingConfiguration(),
-                bundleContext, versionService, firmwareUpgradeService, mdnsHostnameResolver, audioHTTPServer,
-                networkAddressService, null, serialPortProvider, voiceLocationResolver);
+                packetProcessorExecutor, new KeySequentialExecutor(packetProcessorExecutor), eventPublisher,
+                new BindingConfiguration(), bundleContext, versionService, firmwareUpgradeService, hostnameResolver,
+                audioHTTPServer, networkAddressService, null, serialPortProvider, voiceLocationResolver);
         setField("config", new ESPHomeConfiguration());
         setField("frameHelper", frameHelper);
         handler.setCallback(callback);
