@@ -1627,7 +1627,7 @@ class ESPHomeHandlerAudioServicesTest {
     private void invokeAudioManagerMethod(String name) throws Exception {
         Method method = DeviceAudioManager.class.getDeclaredMethod(name);
         method.setAccessible(true);
-        method.invoke(getField("audioManager"));
+        method.invoke(java.util.Objects.requireNonNull(getField("audioManager")));
     }
 
     private Class<?> getFieldType(String name) throws Exception {
