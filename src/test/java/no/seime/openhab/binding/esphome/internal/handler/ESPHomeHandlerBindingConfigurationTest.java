@@ -1,6 +1,7 @@
 package no.seime.openhab.binding.esphome.internal.handler;
 
-import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -9,6 +10,7 @@ import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ScheduledFuture;
@@ -57,9 +59,7 @@ class ESPHomeHandlerBindingConfigurationTest extends AbstractESPHomeHandlerTest 
 
         bindingConfiguration.update(Map.of("defaultEncryptionKey", KEY));
 
-        verify(monitoredExecutor, timeout(2000)).schedule(any(Runnable.class), eq(0L), eq(TimeUnit.SECONDS),
-                contains("Connect"), anyLong());
-        // the connection attempt itself is not run, so the Thing only leaves the configuration error
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertNotNull(getField("frameHelper")));
         verify(callback).statusUpdated(eq(thing),
                 argThat(status -> status.getStatus() == ThingStatus.OFFLINE
                         && status.getStatusDetail() == ThingStatusDetail.NONE
@@ -74,8 +74,7 @@ class ESPHomeHandlerBindingConfigurationTest extends AbstractESPHomeHandlerTest 
         bindingConfiguration.update(Map.of("defaultEncryptionKey", KEY));
 
         verify(frameHelper, timeout(2000)).close();
-        verify(monitoredExecutor, timeout(2000)).schedule(any(Runnable.class), eq(0L), eq(TimeUnit.SECONDS),
-                contains("Connect"), anyLong());
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertNotSame(frameHelper, getField("frameHelper")));
     }
 
     @Test
@@ -90,8 +89,7 @@ class ESPHomeHandlerBindingConfigurationTest extends AbstractESPHomeHandlerTest 
         bindingConfiguration.update(Map.of("defaultEncryptionKey", newKey));
 
         verify(frameHelper, timeout(2000)).close();
-        verify(monitoredExecutor, timeout(2000)).schedule(any(Runnable.class), eq(0L), eq(TimeUnit.SECONDS),
-                contains("Connect"), anyLong());
+        await().atMost(Duration.ofSeconds(2)).untilAsserted(() -> assertNotSame(frameHelper, getField("frameHelper")));
     }
 
     @Test
