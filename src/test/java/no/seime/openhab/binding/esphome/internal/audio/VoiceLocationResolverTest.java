@@ -3,6 +3,7 @@ package no.seime.openhab.binding.esphome.internal.audio;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.HashMap;
@@ -26,6 +27,7 @@ import org.openhab.core.library.items.StringItem;
 import org.openhab.core.semantics.ManagedSemanticTagProvider;
 import org.openhab.core.semantics.internal.SemanticTagRegistryImpl;
 import org.openhab.core.semantics.model.DefaultSemanticTagProvider;
+import org.openhab.core.service.ReadyService;
 import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.link.ItemChannelLinkRegistry;
 
@@ -49,7 +51,8 @@ class VoiceLocationResolverTest {
     void setUp() {
         when(managedSemanticTagProvider.getAll()).thenReturn(List.of());
         // registers openHAB's default semantic tags
-        new SemanticTagRegistryImpl(new DefaultSemanticTagProvider(), managedSemanticTagProvider);
+        new SemanticTagRegistryImpl(new DefaultSemanticTagProvider(), managedSemanticTagProvider,
+                mock(ReadyService.class));
         when(itemRegistry.get(anyString())).thenAnswer(invocation -> items.get(invocation.getArgument(0)));
         when(itemChannelLinkRegistry.getLinkedItemNames(CHANNEL)).thenReturn(Set.of());
         resolver = new VoiceLocationResolver(itemRegistry, itemChannelLinkRegistry);
